@@ -38,20 +38,28 @@ PWA View runs as an icon near the clock.
 | Unmerge one app | Drag its tab off the row, or right-click it and choose **Unmerge this app** |
 | Unmerge everything | Right-click the icon near the clock and choose **Unmerge all** |
 | Close an app | Middle-click its tab |
+| Bring back the last group | Right-click the icon near the clock and choose **Restore last group** |
+| Start PWA View when you sign in | Right-click the icon near the clock and turn on **Start with Windows** |
 | Quit PWA View | Right-click the icon near the clock and choose **Exit**. Your apps stay open. |
+
+## Remembering your group
+
+PWA View remembers which apps are merged, their tab order, the front tab, and the window size and position. When it starts, it merges them again and opens any that are closed. To stop this, turn off **Reopen my group at start** in the menu of the icon near the clock.
+
+- Unmerging an app takes it out of the remembered group.
+- Closing one app takes it out after about 30 seconds. Closing all of them keeps the group.
+- After **Unmerge all**, nothing reopens at the next start, but **Restore last group** still works.
 
 ## How it works
 
 PWA View keeps the merged windows lined up behind one tab row. It does not embed or hide them. If PWA View stops unexpectedly, your apps stay open as normal windows.
 
-It finds PWAs by the app ID that Chromium browsers put on their windows. It makes no network connections and saves no data.
+It finds PWAs by the app ID that Chromium browsers put on their windows. It makes no network connections. The remembered group is saved in `%APPDATA%\PwaView`. **Start with Windows** adds one entry to your user's Windows startup list.
 
 ## Limitations
 
 - There is one merged group at a time.
 - Each app keeps its own title bar and taskbar button.
-- The merged group is not remembered after you exit.
-- PWA View does not start with Windows.
 - Other window managers may interfere with it.
 
 ## Files

@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 public static class Native
 {
@@ -115,7 +116,7 @@ public static class Native
     }
 }
 
-public class Tab { public IntPtr H; public string Title; public Image Icon; }
+public class Tab { public IntPtr H; public string Title, WinId; public Image Icon; }
 
 public class Strip : Form
 {
@@ -162,7 +163,7 @@ public class Strip : Form
     public void Add(IntPtr h)
     {
         if (Find(h) != null || !Native.IsWindow(h)) return;
-        Tab t = new Tab(); t.H = h; t.Title = Native.Title(h); t.Icon = Native.IconOf(h);
+        Tab t = new Tab(); t.H = h; t.Title = Native.Title(h); t.Icon = Native.IconOf(h); t.WinId = Native.AppId(h);
         bool first = Tabs.Count == 0;
         if (first)
         {
@@ -171,6 +172,7 @@ public class Strip : Form
         }
         Tabs.Add(t);
         Select(t);
+        if (!restoring) SaveNow(true);
     }
 
     public void Remove(Tab t, Point? dropAt)
@@ -190,10 +192,12 @@ public class Strip : Form
             Native.SetForegroundWindow(t.H);
         }
         pressed = null; hover = null; Invalidate();
+        if (alive) { if (Tabs.Count > 0) SaveNow(true); else Saved.SetMerged(false); }
     }
 
     public void RemoveAll()
     {
+        StopRestore(); pending.Clear();
         List<Tab> all = new List<Tab>(Tabs); Tabs.Clear(); Active = null; Hide();
         int n = 0;
         foreach (Tab t in all)
@@ -247,7 +251,7 @@ public class Strip : Form
             if (t == null) return;
             switch (ev)
             {
-                case 0x0003: if (Active != t) Select(t); else Place(true); break;
+                case 0x0003: if (Native.GetForegroundWindow() != h) break; if (Active != t) Select(t); else Place(true); break;
                 case 0x000A: sizing = true; break;
                 case 0x000B: sizing = false; filled = false; Settle(); break;
                 case 0x0016: if (t == Active) MinimizeAll(); break;
@@ -275,6 +279,8 @@ public class Strip : Form
     void Settle()
     {
         if (pending.Count > 0) CheckPending();
+        if (restoring) StepRestore();
+        AutoSave();
         if (Active == null) return;
         foreach (Tab t in new List<Tab>(Tabs)) if (!Native.IsWindow(t.H)) Remove(t, null);
         if (Active == null || sizing || dragging || Native.IsIconic(Active.H)) return;
@@ -318,10 +324,107 @@ public class Strip : Form
             if (Find(h) != null) continue;
             string id = Native.AppId(h);
             foreach (string want in new List<string>(pending.Keys))
-                if (App.SameApp(id, want)) { pending.Remove(want); Add(h); break; }
+                if (id == want || App.SameApp(id, want)) { pending.Remove(want); Add(h); break; }
         }
         foreach (string k in new List<string>(pending.Keys))
-            if ((DateTime.Now - pending[k]).TotalSeconds > 20) pending.Remove(k);
+            if ((DateTime.Now - pending[k]).TotalSeconds > 60) pending.Remove(k);
+    }
+
+    // ---- remembering the group ----
+    bool restoring, launched, ending; DateTime launchAt, changedAt; Saved plan; string lastState = "", seenState = "";
+
+    Saved Current()
+    {
+        Saved v = new Saved(); v.Merged = true; v.Box = filled ? beforeFill : box; v.Filled = filled;
+        List<App.Installed> apps = App.InstalledApps();
+        foreach (Tab t in Tabs)
+        {
+            App.Installed a = apps.Find(delegate(App.Installed x) { return App.SameApp(t.WinId, x.Id); });
+            v.Ids.Add(a != null ? a.Id : t.WinId);
+        }
+        v.Active = Tabs.IndexOf(Active);
+        return v;
+    }
+
+    string State()
+    {
+        StringBuilder b = new StringBuilder();
+        foreach (Tab t in Tabs) b.Append(t.WinId).Append('|');
+        return b.Append(Tabs.IndexOf(Active)).Append(filled).Append(filled ? beforeFill : box).ToString();
+    }
+
+    public void SaveNow(bool force)
+    {
+        if (Tabs.Count == 0 || restoring || (ending && !force)) return;
+        Current().Write(); lastState = seenState = State();
+    }
+
+    // Waits before saving, so apps closing one by one at shutdown are not forgotten.
+    void AutoSave()
+    {
+        if (restoring || ending || Tabs.Count == 0) return;
+        string st = State();
+        if (st == lastState) { seenState = st; return; }
+        if (st != seenState) { seenState = st; changedAt = DateTime.Now; }
+        else if ((DateTime.Now - changedAt).TotalSeconds >= SaveDelay) SaveNow(false);
+    }
+    public static int SaveDelay = 30;
+
+    // Merges the remembered apps, opening any that are not open after waitSeconds.
+    public void Restore(int waitSeconds)
+    {
+        Saved v = Saved.Read(); if (v == null || v.Ids.Count == 0) return;
+        plan = v; restoring = true; launched = false; launchAt = DateTime.Now.AddSeconds(waitSeconds);
+        foreach (string id in v.Ids)
+            if (!Tabs.Exists(delegate(Tab t) { return Match(t, id); })) Expect(id);
+    }
+
+    static bool Match(Tab t, string id) { return t.WinId == id || App.SameApp(t.WinId, id); }
+
+    void StepRestore()
+    {
+        if (!launched && DateTime.Now >= launchAt)
+        {
+            launched = true;
+            List<App.Installed> apps = App.InstalledApps();
+            foreach (string id in new List<string>(pending.Keys))
+            {
+                App.Installed a = apps.Find(delegate(App.Installed x) { return x.Id == id; });
+                if (a == null) { pending.Remove(id); continue; }
+                try { Process.Start(a.File); } catch { pending.Remove(id); }
+            }
+        }
+        if (pending.Count > 0) return;
+        Saved v = plan; StopRestore();
+        if (Tabs.Count == 0) return;
+        // Back to the saved order, size and front tab.
+        Dictionary<Tab, int> rank = new Dictionary<Tab, int>();
+        foreach (Tab t in Tabs)
+        {
+            int n = v.Ids.FindIndex(delegate(string id) { return Match(t, id); });
+            rank[t] = (n < 0 ? 1000 : n) * 1000 + Tabs.IndexOf(t);
+        }
+        Tabs.Sort(delegate(Tab a, Tab b) { return rank[a].CompareTo(rank[b]); });
+        Rectangle grab = new Rectangle(v.Box.X, v.Box.Y, v.Box.Width, Px(60));
+        bool onScreen = false;
+        foreach (Screen sc in Screen.AllScreens) { Rectangle x = Rectangle.Intersect(sc.WorkingArea, grab); if (x.Width > 100 && x.Height > 20) onScreen = true; }
+        if (onScreen && v.Box.Width > 100 && v.Box.Height > 100) { box = v.Box; filled = false; }
+        Tab front = v.Active >= 0 && v.Active < v.Ids.Count ? Tabs.Find(delegate(Tab t) { return Match(t, v.Ids[v.Active]); }) : null;
+        Select(front ?? Tabs[0]);
+        if (v.Filled) ToggleFill();
+        SyncOthers();
+        // Apps that could not be opened this time stay in the saved group until the user changes it.
+        lastState = seenState = State();
+        Saved.SetMerged(true);
+    }
+
+    void StopRestore() { restoring = false; plan = null; }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x11) ending = true;                              // Windows is asking to shut down
+        else if (m.Msg == 0x16 && m.WParam == IntPtr.Zero) ending = false; // shutdown was cancelled
+        base.WndProc(ref m);
     }
 
     // ---- drawing ----
@@ -373,7 +476,7 @@ public class Strip : Form
             m.Items.Add("Close this app", null, delegate { Native.PostMessage(t.H, 0x10, IntPtr.Zero, IntPtr.Zero); });
             m.Items.Add(new ToolStripSeparator());
         }
-        m.Items.Add("Unmerge all", null, delegate { RemoveAll(); });
+        m.Items.Add("Unmerge all", null, delegate { RemoveAll(); Saved.SetMerged(false); });
         return m;
     }
 
@@ -416,8 +519,77 @@ public class Strip : Form
     protected override void OnMouseCaptureChanged(EventArgs e) { if (!Capture) { dragging = false; } base.OnMouseCaptureChanged(e); }
 }
 
+// The remembered group, kept in a small text file.
+public class Saved
+{
+    public static string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PwaView");
+    static string GroupFile { get { return Path.Combine(Dir, "group.txt"); } }
+    static string NoReopenFile { get { return Path.Combine(Dir, "no-reopen"); } }
+    public List<string> Ids = new List<string>();
+    public Rectangle Box; public bool Filled, Merged; public int Active;
+
+    public void Write()
+    {
+        try
+        {
+            Directory.CreateDirectory(Dir);
+            List<string> l = new List<string>();
+            l.Add("merged=" + (Merged ? 1 : 0)); l.Add("filled=" + (Filled ? 1 : 0)); l.Add("active=" + Active);
+            l.Add("box=" + Box.X + "," + Box.Y + "," + Box.Width + "," + Box.Height);
+            foreach (string id in Ids) l.Add("app=" + id);
+            string tmp = GroupFile + ".tmp";
+            File.WriteAllLines(tmp, l.ToArray());
+            if (File.Exists(GroupFile)) File.Replace(tmp, GroupFile, null); else File.Move(tmp, GroupFile);
+        }
+        catch (Exception e) { Debug.WriteLine(e); }
+    }
+
+    public static Saved Read()
+    {
+        try
+        {
+            Saved v = new Saved();
+            foreach (string line in File.ReadAllLines(GroupFile))
+            {
+                int i = line.IndexOf('='); if (i < 0) continue;
+                string k = line.Substring(0, i), x = line.Substring(i + 1);
+                if (k == "merged") v.Merged = x == "1";
+                else if (k == "filled") v.Filled = x == "1";
+                else if (k == "active") v.Active = int.Parse(x);
+                else if (k == "app" && x != "" && !v.Ids.Contains(x)) v.Ids.Add(x);
+                else if (k == "box") { string[] n = x.Split(','); v.Box = new Rectangle(int.Parse(n[0]), int.Parse(n[1]), int.Parse(n[2]), int.Parse(n[3])); }
+            }
+            return v;
+        }
+        catch { return null; }
+    }
+
+    public static void SetMerged(bool on) { Saved v = Read(); if (v != null && v.Merged != on) { v.Merged = on; v.Write(); } }
+
+    public static bool Reopen
+    {
+        get { return !File.Exists(NoReopenFile); }
+        set
+        {
+            try { if (value) File.Delete(NoReopenFile); else { Directory.CreateDirectory(Dir); File.WriteAllText(NoReopenFile, ""); } }
+            catch (Exception e) { Debug.WriteLine(e); }
+        }
+    }
+}
+
 public static class App
 {
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    public static bool StartsWithWindows
+    {
+        get { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("PwaView") != null; }
+        set
+        {
+            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+                if (value) k.SetValue("PwaView", "\"" + typeof(App).Assembly.Location + "\" --startup"); else k.DeleteValue("PwaView", false);
+        }
+    }
+
     // Chrome may drop letters from the middle of a long app ID on its windows, so compare both ends.
     public static bool SameApp(string windowId, string appId)
     {
@@ -489,12 +661,12 @@ public static class App
     }
 
     [STAThread]
-    public static void Main()
+    public static void Main(string[] args)
     {
         bool mine;
         using (Mutex m = new Mutex(true, "PwaView.SingleInstance", out mine))
         {
-            if (!mine) { MessageBox.Show("PWA View is already running. Look for its icon near the clock.", "PWA View"); return; }
+            if (!mine) { if (Array.IndexOf(args, "--startup") < 0) MessageBox.Show("PWA View is already running. Look for its icon near the clock.", "PWA View"); return; }
             Application.EnableVisualStyles();
             Strip s = new Strip();
             NotifyIcon n = new NotifyIcon(); n.Icon = MakeIcon(); n.Text = "PWA View"; n.Visible = true;
@@ -503,13 +675,22 @@ public static class App
             {
                 Fill(menu.Items, s);
                 menu.Items.Add(new ToolStripSeparator());
-                ToolStripItem un = menu.Items.Add("Unmerge all", null, delegate { s.RemoveAll(); }); un.Enabled = s.Tabs.Count > 0;
-                menu.Items.Add("Exit", null, delegate { s.RemoveAll(); Application.Exit(); });
+                ToolStripItem un = menu.Items.Add("Unmerge all", null, delegate { s.RemoveAll(); Saved.SetMerged(false); }); un.Enabled = s.Tabs.Count > 0;
+                ToolStripItem last = menu.Items.Add("Restore last group", null, delegate { s.Restore(0); }); last.Enabled = Saved.Read() != null;
+                menu.Items.Add(new ToolStripSeparator());
+                ToolStripMenuItem st = new ToolStripMenuItem("Start with Windows"); st.Checked = StartsWithWindows;
+                st.Click += delegate { StartsWithWindows = !StartsWithWindows; }; menu.Items.Add(st);
+                ToolStripMenuItem re = new ToolStripMenuItem("Reopen my group at start"); re.Checked = Saved.Reopen;
+                re.Click += delegate { Saved.Reopen = !Saved.Reopen; }; menu.Items.Add(re);
+                menu.Items.Add("Exit", null, delegate { s.SaveNow(false); s.RemoveAll(); Application.Exit(); });
                 e.Cancel = false;
             };
             n.ContextMenuStrip = menu;
             n.DoubleClick += delegate { MergeAll(s); };
-            n.ShowBalloonTip(5000, "PWA View is running", "Double-click this icon to merge all open PWAs. Right-click it to pick them.", ToolTipIcon.Info);
+            bool atLogin = Array.IndexOf(args, "--startup") >= 0;
+            Saved g = Saved.Read();
+            if (g != null && g.Merged && Saved.Reopen) s.Restore(atLogin ? 8 : 0);
+            if (!atLogin) n.ShowBalloonTip(5000, "PWA View is running", "Double-click this icon to merge all open PWAs. Right-click it to pick them.", ToolTipIcon.Info);
             Application.Run();
             n.Visible = false; s.Dispose();
         }
